@@ -1,4 +1,51 @@
-# VODKA
+# wodka-gtx
+
+A fork of [VODKA](https://github.com/skuza-oss/vodka) by **skuza** aimed at low-power graphics cards, starting with the **GeForce GTX 16 series**. All credit for the compatibility layer goes to skuza and the VODKA contributors. This fork is independent and keeps the same license, **GPL-3.0-or-later**.
+
+> **En español:** fork de VODKA para tarjetas modestas, sobre todo GTX. Está en desarrollo: todavía no hay descargas propias y los cambios de código aún no están publicados.
+
+## Status
+
+Work in progress. **There are no releases of this fork yet, and the code changes below are not in this repository yet**; they are published once they have been checked in game. The download instructions further down fetch upstream VODKA, not this fork.
+
+| Change | State |
+| --- | --- |
+| Run on cards without ray tracing (no DXR 1.1): the replacement shaders that trace rays are also built without them | Works in local tests, with some visual errors and dark scenes |
+| Smaller buffer heaps on cards under 5 GB | Written, not tested |
+| Lower limit for title memory copies kept on 4 GB cards | Written, not tested |
+| Third texture detail level (`3 levels down`) | Written, not tested |
+
+## Test machine
+
+GTX 1650 4 GB, Intel i5-10300H, 16 GB RAM. In one driving scene it held the 30 FPS cap at 1280×720 output (FSR, 640×368 internal). That is a single scene, not a benchmark: VRAM still goes over budget and there are stutters.
+
+## Suggested settings for a 4 GB GTX
+
+These work with upstream VODKA too.
+
+| Setting | Value |
+| --- | --- |
+| Console profile | Series S |
+| Resolution | 1280×720, 30 FPS cap |
+| Upscaler | FSR, performance |
+| Frame generation | Off |
+| Texture detail | 2 levels down |
+| Draw distance | 60% |
+| Crowd and traffic density | 10% |
+| Motion blur, depth of field | Off |
+| Lazy pipeline compilation | On |
+| Shader preparation | Balanced |
+| Rendering threads (4-core CPU) | 6 |
+
+Keep the game on an SSD: from a mechanical disk it is likely to stutter while driving. Set the NVIDIA shader cache size above the default in the NVIDIA Control Panel.
+
+## Other cards
+
+Only the GTX 1650 has been tried. GTX 10 series cards have no mesh shaders, so upstream notes that objects may be missing.
+
+---
+
+# VODKA (upstream README)
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
