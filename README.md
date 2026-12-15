@@ -2,22 +2,41 @@
 
 A fork of [VODKA](https://github.com/skuza-oss/vodka) by **skuza** aimed at low-power graphics cards, starting with the **GeForce GTX 16 series**. All credit for the compatibility layer goes to skuza and the VODKA contributors. This fork is independent and keeps the same license, **GPL-3.0-or-later**.
 
-> **En español:** fork de VODKA para tarjetas modestas, sobre todo GTX. Está en desarrollo: todavía no hay descargas propias y los cambios de código aún no están publicados.
+> **En español:** fork de VODKA para tarjetas modestas, sobre todo GTX. El código ya está publicado y probado en una GTX 1650; todavía no hay descargas, hay que compilarlo.
 
 ## Status
 
-Work in progress. **There are no releases of this fork yet, and the code changes below are not in this repository yet**; they are published once they have been checked in game. The download instructions further down fetch upstream VODKA, not this fork.
+Work in progress. **There are no releases of this fork yet: build it from source.** The download instructions further down fetch upstream VODKA, not this fork, and the launcher's update button installs upstream too.
 
 | Change | State |
 | --- | --- |
-| Run on cards without ray tracing (no DXR 1.1): the replacement shaders that trace rays are also built without them | Works in local tests, with some visual errors and dark scenes |
-| Smaller buffer heaps on cards under 5 GB | Written, not tested |
-| Lower limit for title memory copies kept on 4 GB cards | Written, not tested |
-| Third texture detail level (`3 levels down`) | Written, not tested |
+| Run on cards without DXR 1.1: the replacement shaders that trace rays are also built without them (`LARP_NORAY=0` turns this off) | Used in game on a GTX 1650; some visual errors and dark scenes remain |
+| 32 MiB buffer heaps on cards under 5 GB | Used in game |
+| Title memory copies in card memory limited to 384 MB on cards under 5 GB (`LARP_COPIES_CARD_MB` sets another limit) | Used in game: less VRAM, fewer artifacts |
+| Third texture detail level, `3 levels down`, in the F10 menu | Passes tests; not tried in game |
+
+## Build
+
+Windows x64, Rust, the Visual Studio C++ build tools and `dxc` from the Windows SDK:
+
+```powershell
+$env:DXC = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
+$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
+cargo build --locked --release -p larp --target x86_64-pc-windows-msvc
+```
+
+Put the new `vodka.exe` and the whole `target\shader-replace` folder (with `noray\`) over an upstream VODKA folder of the same version, then pick that `vodka.exe` in the launcher. `scripts\build-release.ps1` does not package `noray\` yet.
 
 ## Test machine
 
-GTX 1650 4 GB, Intel i5-10300H, 16 GB RAM. In one driving scene it held the 30 FPS cap at 1280×720 output (FSR, 640×368 internal). That is a single scene, not a benchmark: VRAM still goes over budget and there are stutters.
+GTX 1650 4 GB, Intel i5-10300H, 16 GB RAM, game and caches on an SSD, 1280×720 output with FSR. Informal observations from play, not benchmarks:
+
+| Settings | What was seen |
+| --- | --- |
+| FSR performance, frame generation off | about 14-18 FPS in the open world |
+| FSR performance, FSR frame generation 2x, textures 2 levels down, draw distance 30% | about 18 rendered and 36 presented FPS indoors and in parts of the open world; playable, but input feels heavy |
+
+VRAM still goes well over its budget.
 
 ## Suggested settings for a 4 GB GTX
 
@@ -28,16 +47,16 @@ These work with upstream VODKA too.
 | Console profile | Series S |
 | Resolution | 1280×720, 30 FPS cap |
 | Upscaler | FSR, performance |
-| Frame generation | Off |
+| Frame generation | Optional: FSR 2x (shows more frames; input still follows the rendered rate) |
 | Texture detail | 2 levels down |
-| Draw distance | 60% |
+| Draw distance | 30-60% |
 | Crowd and traffic density | 10% |
 | Motion blur, depth of field | Off |
 | Lazy pipeline compilation | On |
 | Shader preparation | Balanced |
 | Rendering threads (4-core CPU) | 6 |
 
-Keep the game on an SSD: from a mechanical disk it is likely to stutter while driving. Set the NVIDIA shader cache size above the default in the NVIDIA Control Panel.
+Keep the game, the caches and the Windows page file on an SSD. Set the NVIDIA shader cache size above the default in the NVIDIA Control Panel.
 
 ## Other cards
 

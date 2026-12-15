@@ -220,6 +220,10 @@ and bottom level the dispatch is bound to were built.
 A container that reads them but whose `.views` does not declare `positions` is refused at its program's first
 use: it binds `u254`, which the host does not declare.
 
+### Without ray tracing (`noray/`)
+
+On a device below DXR 1.1 the driver refuses any shader with a ray query. So `apps/larp/build.rs` also compiles every replacement that uses `RayQuery<` with `shaders/noray.hlsli` in front of it, into `shader-replace/noray/`: the query never hits, and the program keeps the rest of its code. The layer takes that variant on such a device, binds no acceleration structure for it, and `LARP_NORAY=0` turns this off. A new replacement needs nothing extra unless it calls a `RayQuery` method the stub does not have; add it there.
+
 ## A program that does not translate
 
 `<hash>.<stage>.interface` beside the source (copied by the build) is used only when the program does not
