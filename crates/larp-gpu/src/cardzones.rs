@@ -726,12 +726,23 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// The same stretches by the title's render phase they were recorded
+/// under (`None`: none named), per host queue.
+static PHASES: [Mutex<Option<std::collections::HashMap<Option<&'static str>, Sum>>>; 2] =
+    [const { Mutex::new(None) }; 2];
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let sums = sums.get_or_insert_with(Default::default);
+    let mut phases = PHASES[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let phases = phases.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
+        let p = phases.entry(mark.scope).or_default();
+        p.stretches += 1;
+        p.ticks += ticks;
+        p.longest = p.longest.max(ticks);
         let s = match sums.get_mut(mark.name.as_ref()) {
             Some(s) => s,
             None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
@@ -892,6 +903,21 @@ pub(crate) fn report() {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        if let Some(phases) = PHASES[queue].lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let mut phases: Vec<(f64, f64, String)> = phases
+                .into_iter()
+                .map(|(name, s)| (ms(s.ticks) / frames, ms(s.longest), name.unwrap_or("no phase named").to_owned()))
+                .collect();
+            phases.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let text: Vec<String> =
+                phases.iter().take(30).map(|(ms, longest, name)| format!("{name} {ms:.3} ({longest:.3})")).collect();
+            tracing::info!(
+                "the card's time by the title's render phase (LARP_CARD_TIMES), {} queue, per frame over {frames:.0} \
+                 frames, as ms a frame (the longest stretch in ms): {}",
+                crate::queues::name(queue),
+                text.join("; ")
+            );
+        }
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {

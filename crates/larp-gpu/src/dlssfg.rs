@@ -367,6 +367,19 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+/// Whether the settings ask for frame generation at all (any count over 0,
+/// not XeSS's): known at startup, before the generators have said what they
+/// offer.
+pub(crate) fn generation_requested() -> bool {
+    ASKED_GENERATOR.load(Relaxed) != 3 && asked() != 0
+}
+
+/// Whether any frame generation is asked for now (the layer's FSR, DLSS or
+/// Intel's): the settings' count is not 0 and the generator can run.
+pub(crate) fn generation_asked() -> bool {
+    crate::xefg::on() || wanted().1 != 0
+}
+
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
     !crate::xefg::on() && {
@@ -1130,6 +1143,10 @@ struct Pictures {
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
+    /// With the swap chain on its own queue: the value of
+    /// [`Presenting::shown_fence`] behind the last list there that reads
+    /// these pictures. A list that writes them waits for it first.
+    shown_by: AtomicU64,
 }
 
 /// What FSR's context is made for: one is made again when any of it
@@ -1187,6 +1204,16 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// With the swap chain on its own queue ([`crate::host::PresentQueue`]):
+    /// our fence there, its value last signalled, our lists for it and
+    /// what they name, each until the fence passes its value.
+    shown_fence: Option<ID3D12Fence>,
+    shown_sent: u64,
+    show_lists: Vec<OwnList>,
+    shown_retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    /// The other set of pictures: with the swap chain on its own queue, a
+    /// frame's are written while the frame before's are still shown.
+    spare: Option<Arc<Pictures>>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1202,6 +1229,12 @@ impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        let shown_fence = if crate::host::present_queue().is_some() {
+            // SAFETY: plain object creation.
+            Some(unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?)
+        } else {
+            None
+        };
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
@@ -1221,6 +1254,11 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            shown_fence,
+            shown_sent: 0,
+            show_lists: Vec::new(),
+            shown_retiring: Vec::new(),
+            spare: None,
         })
     }
 
@@ -1228,16 +1266,35 @@ impl Presenting {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
+        self.reap_shown();
         finished
     }
 
-    /// Records with `record` into a list of ours whose last run has
-    /// finished (a new one if none has), runs it on the graphics queue and
-    /// signals our fence behind it. False if there was no list or it did
-    /// not run.
-    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
-        let finished = self.reap();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
+    /// Of our lists on the swap chain's own queue: the value they have
+    /// reached (all of them, with none there).
+    fn reap_shown(&mut self) -> u64 {
+        let Some(fence) = &self.shown_fence else { return self.shown_sent };
+        // SAFETY: our fence.
+        let finished = unsafe { fence.GetCompletedValue() };
+        self.shown_retiring.retain(|(value, _)| *value > finished);
+        finished
+    }
+
+    /// Every list of ours has run.
+    fn idle(&mut self) -> bool {
+        self.reap() >= self.sent && self.reap_shown() >= self.shown_sent
+    }
+
+    /// Records with `record` into one of `lists` whose last run has
+    /// finished (`finished`: the value its fence has reached), a new one if
+    /// none has: its index, closed.
+    fn record(
+        host: &Host,
+        lists: &mut Vec<OwnList>,
+        finished: u64,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Option<usize> {
+        let index = match lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
                 // SAFETY: plain object creation.
@@ -1252,17 +1309,17 @@ impl Presenting {
                 };
                 match made {
                     Ok(list) => {
-                        self.lists.push(list);
-                        self.lists.len() - 1
+                        lists.push(list);
+                        lists.len() - 1
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
+                        return None;
                     }
                 }
             }
         };
-        let own = &mut self.lists[index];
+        let own = &mut lists[index];
         // SAFETY: the list's last run has finished and `record` records into an open list.
         let recorded = unsafe {
             (|| -> windows::core::Result<()> {
@@ -1274,8 +1331,37 @@ impl Presenting {
         };
         if let Err(error) = recorded {
             tracing::warn!(%error, "frame generation: a list of ours did not record");
-            return false;
+            return None;
         }
+        Some(index)
+    }
+
+    /// [`Presenting::run`] on the swap chain's own queue, behind our lists
+    /// on the graphics queue (which write what it reads). False if there
+    /// is no such queue, no list or it did not run.
+    fn run_shown(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let Some(queue) = crate::host::present_queue() else { return false };
+        let Some(fence) = self.shown_fence.clone() else { return false };
+        let finished = self.reap_shown();
+        let Some(index) = Self::record(host, &mut self.show_lists, finished, record) else { return false };
+        queue.behind(&self.fence, self.sent);
+        let own = &mut self.show_lists[index];
+        if let Err(error) = queue.run(&own.list, &fence, self.shown_sent + 1) {
+            crate::host::fail(format_args!("frame generation: a list on the swap chain's queue could not be tracked ({error})"));
+        }
+        self.shown_sent += 1;
+        own.sent = self.shown_sent;
+        true
+    }
+
+    /// Records with `record` into a list of ours whose last run has
+    /// finished (a new one if none has), runs it on the graphics queue and
+    /// signals our fence behind it. False if there was no list or it did
+    /// not run.
+    fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let finished = self.reap();
+        let Some(index) = Self::record(host, &mut self.lists, finished, record) else { return false };
+        let own = &mut self.lists[index];
         // The queue may have accepted the list before signaling failed.
         // Its resources cannot be reclaimed without a completion fence.
         if let Err(error) = host.run_own(&own.list, &self.fence, self.sent + 1) {
@@ -1310,7 +1396,8 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, |list| {
+        let on_own_queue = self.shown_fence.is_some();
+        let draw = |list: &ID3D12GraphicsCommandList| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -1342,7 +1429,21 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        });
+        };
+        if on_own_queue {
+            let ran = self.run_shown(host, draw);
+            if let Some(panel) = panel {
+                self.shown_retiring.push((self.shown_sent, Box::new(panel)));
+            }
+            if ran {
+                // Until that list has run; a list that writes them waits for it.
+                pictures.shown_by.store(self.shown_sent, Relaxed);
+                self.shown_retiring.push((self.shown_sent, Box::new(pictures.clone())));
+                self.present();
+            }
+            return;
+        }
+        let ran = self.run(host, draw);
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
@@ -1385,12 +1486,22 @@ impl Presenting {
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
         }
+        if let Some(fence) = &self.shown_fence {
+            // SAFETY: our fence.
+            while unsafe { fence.GetCompletedValue() } < self.shown_sent && Instant::now() < until {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
     }
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
+        if self.shown_fence.is_some() {
+            // The other set: the last frame's may still be shown.
+            std::mem::swap(&mut self.pictures, &mut self.spare);
+        }
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
         if let Some(p) =
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
@@ -1421,8 +1532,9 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for, shown_by: AtomicU64::new(0) });
         if let Some(old) = self.pictures.replace(made.clone()) {
+            self.shown_retiring.push((self.shown_sent, Box::new(old.clone())));
             self.retire(Box::new(old));
         }
         Some(made)
@@ -1502,7 +1614,7 @@ fn forget_inputs() {
 
 /// Releases stopped FSR state only after its last submitted list finishes.
 fn drop_finished(presenting: &mut Option<Presenting>) {
-    if presenting.as_mut().is_some_and(|p| p.reap() >= p.sent) {
+    if presenting.as_mut().is_some_and(Presenting::idle) {
         *presenting = None;
     }
 }
@@ -1696,6 +1808,15 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    if let Some(fence) = &p.shown_fence {
+        // These pictures were last shown two frames ago, on the swap
+        // chain's own queue: written once that has run (as a rule, long ago).
+        let by = pictures.shown_by.load(Relaxed);
+        // SAFETY: our fence.
+        if by > unsafe { fence.GetCompletedValue() } {
+            host.graphics_wait(fence, by);
+        }
+    }
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));

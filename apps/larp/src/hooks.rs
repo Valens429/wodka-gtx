@@ -1271,13 +1271,13 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     let record = || larp_hle::modules::placement::with_recording_priority(|| original(phase));
-    if !larp_tracy::ON {
+    if !larp_tracy::ON && !phase_times() {
         return record();
     }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
-    let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
+    let _zone = larp_tracy::ON.then(|| larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1)));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let result = record();
     larp_hle::cardzones::title_records(before);
@@ -1288,14 +1288,14 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority {
+    if !larp_tracy::ON && !priority && !phase_times() {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
-    if larp_tracy::ON {
+    if larp_tracy::ON || phase_times() {
         name_phases(phases);
     }
     let f = phases.invoke;
@@ -1305,6 +1305,14 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::info!(priority, "hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
         Err(e) => tracing::warn!(priority, "hook: frame_render_phase_invoke at title+{:#x} not placed: {e}", f.rva),
     }
+}
+
+/// Whether the card's time is summed by what ran (`LARP_CARD_TIMES` set
+/// and not 0): then the sums are also given by the title's render phase,
+/// which needs the phases named in any build.
+fn phase_times() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CARD_TIMES").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 /// Group profiler zones by the title's render phase.

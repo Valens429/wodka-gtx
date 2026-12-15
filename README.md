@@ -13,7 +13,10 @@ Work in progress. **There are no releases of this fork yet: build it from source
 | Run on cards without DXR 1.1: the replacement shaders that trace rays are also built without them (`LARP_NORAY=0` turns this off) | Used in game on a GTX 1650; some visual errors and dark scenes remain |
 | 32 MiB buffer heaps on cards under 5 GB | Used in game |
 | Title memory copies in card memory limited to 384 MB on cards under 5 GB (`LARP_COPIES_CARD_MB` sets another limit) | Used in game: less VRAM, fewer artifacts |
-| Third texture detail level, `3 levels down`, in the F10 menu | Passes tests; not tried in game |
+| Third texture detail level, `3 levels down`, in the F10 menu | Used in game |
+| FSR frame generation presents from a queue of its own (the swap chain is made on it when frame generation is on at startup; `LARP_PRESENT_QUEUE=0` turns it off, `1` forces it): the graphics queue no longer waits behind presents | Used in game on a GTX 1650: the graphics queue idle time per frame fell from about 26 ms to 7-10 ms |
+| Uploads into card buffers go on the graphics queue only while frame generation is on, on the copy queue otherwise (`LARP_COPIES_ON_GRAPHICS=1` or `0` forces either) | Used in game |
+| `LARP_SWAP_BUFFERS` (2-8) sets the swap chain's buffers; `LARP_STREAM_POOL_MB` caps the title's texture streaming budget | Both off by default: 4 buffers crashed the driver inside a present, and a 2 GB cap cut VRAM but made streaming slower |
 
 ## Build
 
@@ -35,6 +38,7 @@ GTX 1650 4 GB, Intel i5-10300H, 16 GB RAM, game and caches on an SSD, 1280×720 
 | --- | --- |
 | FSR performance, frame generation off | about 14-18 FPS in the open world |
 | FSR performance, FSR frame generation 2x, textures 2 levels down, draw distance 30% | about 18 rendered and 36 presented FPS indoors and in parts of the open world; playable, but input feels heavy |
+| 720p output, FSR ultra performance (432×240 rendered), textures 3 levels down | open world about 17 FPS without frame generation; with FSR 2x about 15 rendered and 30 presented. The cost barely follows the resolution: about 3500 draws a frame stay |
 
 VRAM still goes well over its budget.
 

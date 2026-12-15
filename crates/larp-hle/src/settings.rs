@@ -931,6 +931,15 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
+        // The engine settings this layer does not know the effect of, as
+        // the title had them: what a change there is measured against.
+        let untested: Vec<String> = s
+            .opts
+            .iter()
+            .filter(|o| o.def.page == larp_game::settings::Page::Untested)
+            .filter_map(|o| o.title.map(|v| format!("{}={}", o.def.key, o.number(v))))
+            .collect();
+        println!("settings       the title's own untested settings: {}", untested.join(", "));
         println!(
             "settings       the title's first settings apply: {}",
             if ours.is_empty() {

@@ -1606,16 +1606,24 @@ fn elastic_next(
 /// use, the free space in the texture heaps and the target: the new budget
 /// if it moved.
 pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> Option<u64> {
-    let base = ELASTIC_BASE.load(Relaxed);
-    if base == 0 || ARENA[1].load(Relaxed) == 0 {
+    if ELASTIC_BASE.load(Relaxed) == 0 || ARENA[1].load(Relaxed) == 0 {
         return None;
     }
+    static CAPPED: std::sync::Once = std::sync::Once::new();
+    CAPPED.call_once(cap_budget);
+    let base = ELASTIC_BASE.load(Relaxed);
     let calm = if refused > 0 {
         ELASTIC_CALM_FRAMES.store(0, Relaxed);
+        STARVED_FRAMES.fetch_add(1, Relaxed);
         0
     } else {
+        STARVED_FRAMES.store(0, Relaxed);
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
+    // Refused for the budget for long under a cap of ours: the budget rises
+    // as if the card had room, so the title is never held from what it
+    // must have (it goes back down once the refusals stop).
+    let target = if CAP_ON.load(Relaxed) && STARVED_FRAMES.load(Relaxed) >= STARVED_RISE { u64::MAX } else { target };
     let most = ELASTIC_MOST.load(Relaxed);
     let next = |used, budget| elastic_next(budget, base, most, used, refused, calm, card, room, target);
     let (used, budget) = title_use();
@@ -1623,6 +1631,58 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64, refused: u64) -> O
         return None;
     }
     apply_elastic_step(&Locked::take(), next)
+}
+
+/// Frames in a row with a budget refusal.
+static STARVED_FRAMES: AtomicU64 = AtomicU64::new(0);
+/// Of them, the most after which a capped budget rises regardless of the card.
+const STARVED_RISE: u64 = 90;
+/// A cap of ours lowered the title's own budget.
+static CAP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The title's pool budget on a card of under 5 GiB (wodka-gtx). The title
+/// brings the budget it has on its console (about 4 GB on a GTX 1650 run),
+/// so its streamer keeps up to 2.5 GB that a 4 GB card has no room for: the
+/// card ran 1-1.5 GB over its budget at the most streaming pressure, with
+/// the system moving memory to the PC's under the frame.
+const TINY_CARD_POOL: u64 = 2048 << 20;
+
+/// The budget cap asked for: `LARP_STREAM_POOL_MB` (0: none), else
+/// [`TINY_CARD_POOL`] on a card of under 5 GiB.
+fn stream_cap() -> Option<u64> {
+    if let Some(mb) = std::env::var("LARP_STREAM_POOL_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        return (mb != 0).then_some(mb << 20);
+    }
+    // Off by default: at 2048 MB on a GTX 1650 (2026-12-15) the card's peak
+    // fell 4.75 -> 4.09 GB, but the title was refused some 500 000 times in
+    // the open world and ran 12 -> 9.3 fps. Asked for with the variable only.
+    let _ = TINY_CARD_POOL;
+    None
+}
+
+/// Lowers the title's pool budget to [`stream_cap`], never under what the
+/// pool holds then (a budget under the pool's use has the title retry
+/// without end); the elastic budget's floor goes with it.
+fn cap_budget() {
+    let Some(cap) = stream_cap() else { return };
+    let l = Locked::take();
+    let (used, budget) = (l.used(), l.budget());
+    let to = cap.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
+    if to >= budget {
+        return;
+    }
+    // SAFETY: the title's pool budget, eight bytes in its image, written
+    // under its lock as its pager reads it.
+    unsafe { (l.0.budget as *mut u64).write_volatile(to) };
+    drop(l);
+    ELASTIC_BASE.store(to, Relaxed);
+    CAP_ON.store(true, Relaxed);
+    tracing::info!(
+        title_mb = budget >> 20,
+        capped_mb = to >> 20,
+        used_mb = used >> 20,
+        "streamed memory: the title's pool budget capped for a small card (LARP_STREAM_POOL_MB, 0: the title's own)"
+    );
 }
 
 // The unlocked sample only avoids taking the lock on steady frames.
