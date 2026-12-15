@@ -218,6 +218,9 @@ struct File {
     tuavs: Vec<(u8, u8, u32, u8)>,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// The `noray/` build of a replacement that traces: no ray query and no
+    /// structure, for a host without DXR 1.1.
+    noray: bool,
 }
 
 impl File {
@@ -394,6 +397,8 @@ struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
+    // Likewise read at first use, and only on a host without DXR 1.1.
+    noray: std::sync::Mutex<HashMap<ReplacementKey, Option<&'static File>>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -409,6 +414,9 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
 static HEAP: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
+
+/// The programs replaced by their `noray/` build, by hash.
+static NORAY: std::sync::Mutex<Vec<ReplacementHash>> = std::sync::Mutex::new(Vec::new());
 
 /// What `<hash>.<stage>.interface` declares, one per line (`#` begins a comment):
 /// - `user <index> group-base`: user-data dword `index` is the number of the first thread
@@ -478,6 +486,11 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if crate::host::no_ray_queries()
+            && let Some(stub) = self.noray_of(key, base)
+        {
+            return Some(stub);
+        }
         if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
             return None;
         }
@@ -512,6 +525,38 @@ impl Replacements {
                 }
             })
             .as_ref()
+    }
+
+    /// `noray/<name>` beside `base`, with its declarations except the
+    /// structures; read once. `None` when `base` has no such build.
+    fn noray_of(&self, key: ReplacementKey, base: &File) -> Option<&'static File> {
+        let mut read = self.noray.lock().unwrap_or_else(|e| e.into_inner());
+        *read.entry(key).or_insert_with(|| {
+            let path = base.path.parent()?.join("noray").join(base.path.file_name()?);
+            if !path.is_file() {
+                return None;
+            }
+            let loaded = load(&path).and_then(|(_, mut stub)| {
+                stub.cbvs.clone_from(&base.cbvs);
+                stub.srvs.clone_from(&base.srvs);
+                stub.srv_shift_dword = base.srv_shift_dword;
+                stub.tsrvs.clone_from(&base.tsrvs);
+                stub.tsrv_shift_dword = base.tsrv_shift_dword;
+                stub.tuavs.clone_from(&base.tuavs);
+                stub.interface.clone_from(&base.interface);
+                stub.noray = true;
+                stub.validate_sidecars(false)?;
+                Ok(stub)
+            });
+            match loaded {
+                // Kept for the process, like the folder it belongs to.
+                Ok(stub) => Some(&*Box::leak(Box::new(stub))),
+                Err(why) => {
+                    tracing::warn!(file = %path.display(), %why, "no-ray-tracing replacement refused");
+                    None
+                }
+            }
+        })
     }
 
     fn identity(&self, use_od: bool) -> [u8; 32] {
@@ -842,7 +887,7 @@ fn read(dir: &Path, bundled: bool) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements { files, shadow_od: OnceLock::new(), noray: Default::default() })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1222,6 +1267,7 @@ fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), Strin
         tsrv_shift_dword: None,
         tuavs: Vec::new(),
         interface: None,
+        noray: false,
     };
     Ok(((hash, stage), file))
 }
@@ -1402,6 +1448,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             return None;
         }
     };
+    if file.noray {
+        without_structures(&mut with);
+    }
     // Hand-written replacements read table CBVs/SRVs through `t252` (`SLOT_TABLES`)
     // and view shifts through `t253` (`SLOT_SHIFTS`), not promoted root CBVs/SRVs or
     // packed shifts. Normalize `with` BEFORE validating replacement bindings so
@@ -1531,6 +1580,13 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     // (nor are the translation's meetings its)
     host.lds_meetings = [0; 2];
     REPLACED.fetch_add(1, Relaxed);
+    if file.noray {
+        let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
+        let mut noray = NORAY.lock().unwrap_or_else(|e| e.into_inner());
+        if !noray.contains(&hash) {
+            noray.push(hash);
+        }
+    }
     if file.heap {
         let hash = ReplacementHash::parse(hash).expect("file validated the replacement hash");
         let mut heap = HEAP.lock().unwrap_or_else(|e| e.into_inner());
@@ -1702,6 +1758,23 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
 /// the view heap (its `.views` file's `heap` line).
 pub fn heap_structures(hash: &str) -> bool {
     ReplacementHash::parse(hash).is_some_and(|hash| HEAP.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash))
+}
+
+/// Whether program `hash` runs its `noray/` replacement: what it reads of title
+/// memory is no walk of the console's structures, so its dispatches are kept.
+pub fn noray(hash: &str) -> bool {
+    ReplacementHash::parse(hash).is_some_and(|hash| NORAY.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash))
+}
+
+/// Takes the structures out of a translation's interface, for a replacement
+/// that binds none: a bind of one on a host without them drops the dispatch.
+fn without_structures(host: &mut HostShader) {
+    host.root_srvs.retain(|&s| !is_rtas_slot(s));
+    host.root_uavs.retain(|&s| {
+        s != crate::rt::SLOT_POOL
+            && s != SLOT_RT_COUNTS
+            && !(0..RTAS_VIEWS).any(|k| s == crate::rt::SLOT_INSTANCES + k)
+    });
 }
 
 /// Programs replaced, files refused and files for programs that do not
@@ -1878,6 +1951,7 @@ mod tests {
             tsrv_shift_dword: None,
             tuavs: Vec::new(),
             interface: None,
+            noray: false,
         }
     }
 
@@ -1976,6 +2050,7 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            noray: Default::default(),
         };
         let mut portable = folder(1, None);
         let without_face = portable.identity(false);
@@ -2113,6 +2188,7 @@ mod tests {
             bindings: Vec::new(),
             views: Vec::new(),
             interface: None,
+            noray: false,
             heap: false,
             cbvs,
             srvs: Vec::new(),
@@ -2136,6 +2212,7 @@ mod tests {
         let folder = Replacements {
             files: std::collections::HashMap::from([(promoted_key, promoted_file), (plain_key, plain_file)]),
             shadow_od: OnceLock::new(),
+            noray: Default::default(),
         };
         // With promotions disabled on this thread, the promoted replacement is cleanly
         // bypassed (`None`, zero refusals) while non-promoted replacements stay active.

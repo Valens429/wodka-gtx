@@ -113,6 +113,18 @@ const CARD_KINDS: [Kind; 2] = [Kind::Card, Kind::CardTilesFixed];
 const SMALL_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
+/// The card buffers' heap on a card of under [`TINY_CARD`]: the free space
+/// of 64 MiB heaps is memory such a card is already short of (a 4 GB GTX
+/// 1650 over its budget held 150-260 MB of it). [`MOST`] still fits.
+const TINY_CARD_HEAP: u64 = 32 << 20;
+const TINY_CARD: u64 = 5 << 30;
+
+/// The card buffers' default on a card of `dedicated` bytes, where it is not
+/// [`heap_size_for`]'s. `LARP_CARD_HEAP_MB` still takes precedence.
+fn tiny_card_heap(dedicated: u64) -> Option<u64> {
+    (dedicated != 0 && dedicated < TINY_CARD).then_some(TINY_CARD_HEAP)
+}
+
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
 /// (LarpCity PR #5691.)
@@ -168,6 +180,9 @@ fn heap_size_of(kind: Kind) -> u64 {
     } else {
         None
     };
+    let card = card.or_else(|| {
+        (kind == Kind::Card).then(|| crate::host::host()).flatten().and_then(|h| tiny_card_heap(h.adapter_memory()))
+    });
     selected_heap_size(kind, heap_size, card)
 }
 
@@ -1013,6 +1028,10 @@ mod tests {
     #[test]
     fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
         // (LarpCity PR #5691.)
+        assert_eq!(tiny_card_heap(3935 << 20), Some(TINY_CARD_HEAP));
+        assert_eq!(tiny_card_heap(6 << 30), None);
+        assert_eq!(tiny_card_heap(0), None);
+        assert!(TINY_CARD_HEAP >= MOST);
         assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
         assert_eq!(heap_size_for(12 << 30), HEAP);
         assert_eq!(heap_size_for(0), HEAP);

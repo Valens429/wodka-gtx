@@ -232,15 +232,18 @@ static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 
 /// The player's texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
-    let levels = levels.min(MOST_TEXTURE_DROP);
+    let levels = levels.min(MOST_ASKED_DROP);
     if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
     }
 }
 
-/// The most levels [`ask_texture_drop`] takes: the bands are four, and the
-/// coarsest stays.
+/// The most levels the streaming pressure takes off ([`adaptive_drop`]).
 const MOST_TEXTURE_DROP: u32 = 2;
+
+/// The most levels [`ask_texture_drop`] takes: the bands are four, so at
+/// this many every streamed texture is asked for in the coarsest.
+const MOST_ASKED_DROP: u32 = 3;
 
 /// The levels below the title's choice; read at every band the title
 /// chooses.

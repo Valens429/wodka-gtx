@@ -603,6 +603,8 @@ pub(crate) struct Stage {
     /// (`crate::shader_replace::heap_structures`): each bind keeps what the
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
+    /// Its replacement traces nothing (`crate::shader_replace::noray`).
+    pub(crate) noray: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
     /// The stage fell back to the unreplaced translation after D3D12 refused
@@ -1119,6 +1121,7 @@ impl HostPipeline {
                 heap_structures: !stage_fallback
                     && !lean
                     && crate::shader_replace::heap_structures(&shader.hash),
+                noray: !stage_fallback && !lean && crate::shader_replace::noray(&shader.hash),
                 quad,
                 fallback: stage_fallback,
                 lean,

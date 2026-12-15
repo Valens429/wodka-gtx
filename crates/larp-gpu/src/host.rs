@@ -271,6 +271,9 @@ pub(crate) struct Host {
     adapter: Option<IDXGIAdapter3>,
     /// Use the unoptimized tiled-shadow shader on affected Blackwell drivers.
     shadow_od: bool,
+    /// Below ray-tracing tier 1.1: the replacements that trace run their
+    /// `noray/` build (`LARP_NORAY=0` leaves them as they are).
+    no_ray_queries: bool,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1842,6 +1845,25 @@ pub(crate) fn shadow_od() -> bool {
     HOST.get().and_then(|h| h.as_ref().ok()).is_some_and(|host| host.shadow_od)
 }
 
+/// Offline translation has no device, so it keeps the replacements that trace.
+pub(crate) fn no_ray_queries() -> bool {
+    HOST.get().and_then(|h| h.as_ref().ok()).is_some_and(|host| host.no_ray_queries)
+}
+
+/// Whether `device` runs inline ray queries (ray-tracing tier 1.1).
+fn ray_queries(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    };
+    asked.is_ok() && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HostUse {
     Gameplay,
@@ -2305,6 +2327,11 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
             selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
         });
+        let no_ray_queries = !ray_queries(&device)
+            && !std::env::var("LARP_NORAY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        if no_ray_queries {
+            tracing::info!("host device: no DXR 1.1, the replacements that trace run without rays (LARP_NORAY=0: not)");
+        }
         tracing::info!(
             name,
             vendor = format_args!("{:#06x}", desc.VendorId),
@@ -2418,6 +2445,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             presenter: Mutex::new(None),
             adapter,
             shadow_od,
+            no_ray_queries,
         })
     }
 }

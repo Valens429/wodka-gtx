@@ -122,7 +122,7 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Resu
 /// The loader checks beside the executable and two directories above it.
 /// Only the usual `target/<triple>/<profile>` layout reaches the packager's
 /// shader folder that way. Stage the same files beside other Cargo builds.
-fn stage_replacements(out: &Path, built: &[PathBuf]) {
+fn stage_replacements(out: &Path, built: &[PathBuf], noray: &[PathBuf]) {
     let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     // <profile>/build/larp-<hash>/out
     let Some(bin) = cargo_out.ancestors().nth(2)
@@ -146,6 +146,9 @@ fn stage_replacements(out: &Path, built: &[PathBuf]) {
         let sidecar = out.join("nvidia-od").join("191ecaed66eea3b1.compute.dxil");
         if sidecar.is_file() {
             stage(&dir.join("nvidia-od"), &[sidecar]);
+        }
+        if !noray.is_empty() {
+            stage(&dir.join("noray"), noray);
         }
     }
 }
@@ -180,6 +183,17 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     failed.sort_unstable();
 }
 
+/// Whether a source, or a local include it names, declares a ray query.
+fn traces(path: &Path) -> bool {
+    let Ok(source) = std::fs::read_to_string(path) else { return false };
+    let query = |text: &str| text.contains("RayQuery<");
+    query(&source)
+        || source
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("#include \"")?.split_once('"'))
+            .any(|(name, _)| std::fs::read_to_string(path.with_file_name(name)).is_ok_and(|t| query(&t)))
+}
+
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let shaders = repo.join("shaders");
@@ -206,6 +220,15 @@ fn replacements() {
     let mut jobs = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut built = Vec::new();
+    // The sources that trace, each built a second time over `noray.hlsli`
+    // into `noray/`, through a two-line wrapper in cargo's own folder.
+    let cargo_out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    let stub = shaders.join("noray.hlsli");
+    let noray_out = out.join("noray");
+    std::fs::create_dir_all(&noray_out).unwrap_or_else(|e| panic!("{}: {e}", noray_out.display()));
+    println!("cargo:rerun-if-changed={}", noray_out.display());
+    let mut noray = Vec::new();
+    let mut wrappers: Vec<(PathBuf, PathBuf, &str)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -235,6 +258,17 @@ fn replacements() {
         if !fresh(&to) {
             jobs.push((path.as_path(), to, profile, "-O3"));
         }
+        if traces(path) {
+            let to = noray_out.join(format!("{name}.dxil"));
+            noray.push(to.clone());
+            if !fresh(&to) {
+                let wrapper = cargo_out.join(format!("noray.{name}.hlsl"));
+                let include = |p: &Path| format!("#include \"{}\"\n", p.display().to_string().replace('\\', "/"));
+                std::fs::write(&wrapper, include(&stub) + &include(path))
+                    .unwrap_or_else(|e| panic!("{}: {e}", wrapper.display()));
+                wrappers.push((wrapper, to, profile));
+            }
+        }
         if name == "191ecaed66eea3b1.compute" {
             let dir = out.join("nvidia-od");
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
@@ -245,7 +279,8 @@ fn replacements() {
             }
         }
     }
+    jobs.extend(wrappers.iter().map(|(from, to, profile)| (from.as_path(), to.clone(), *profile, "-O3")));
     compile_pending(jobs, &mut failed);
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
-    stage_replacements(&out, &built);
+    stage_replacements(&out, &built, &noray);
 }

@@ -276,6 +276,19 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 
+/// [`CARD_MOST`] on a card of under 5 GiB of its own memory: a 4 GB GTX 1650
+/// held 650-800 MB of copies while some 600 MB over its budget. A copy past
+/// it stays in the PC's memory, as one the budget refuses does.
+/// `LARP_COPIES_CARD_MB` sets the number on any card.
+const TINY_CARD_MOST: u64 = 384 << 20;
+
+fn card_most_for(dedicated: u64, asked_mb: Option<&str>) -> u64 {
+    if let Some(mb) = asked_mb.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return mb.min(CARD_MOST >> 20) << 20;
+    }
+    if dedicated != 0 && dedicated < 5 << 30 { TINY_CARD_MOST } else { CARD_MOST }
+}
+
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -323,14 +336,17 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    if size < CARD_LEAST || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
     if !host.card_ready() {
         return None;
     }
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        card_most_for(host.adapter_memory(), std::env::var("LARP_COPIES_CARD_MB").ok().as_deref())
+    });
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {

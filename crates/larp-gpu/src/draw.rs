@@ -5098,7 +5098,7 @@ impl State {
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: the dispatch is dropped
             // (`LARP_DROP_UNBUILT_RT=0` runs it).
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            if plan.memory && !plan.structures && !stage.noray && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
             STORES.set(t.stores);
